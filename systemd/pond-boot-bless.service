@@ -1,0 +1,17 @@
+[Unit]
+Description=Pond boot blessing completion
+DefaultDependencies=no
+Requires=boot-complete.target
+After=boot-complete.target multi-user.target
+Before=shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/boot/efi
+ConditionPathExists=/boot/efi/EFI/pond/grubenv
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/pond-boot-bless bless
+
+[Install]
+WantedBy=multi-user.target

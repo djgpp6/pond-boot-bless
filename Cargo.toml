@@ -1,0 +1,11 @@
+[package]
+name = "pond-boot-bless"
+version = "0.1.0"
+edition = "2021"
+description = "Prototype boot blessing and automatic rollback helper for Pond OS"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
