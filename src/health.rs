@@ -43,9 +43,13 @@ pub fn vmlinuz_path(root: &Path, kver: &str) -> PathBuf {
         .join("vmlinuz")
 }
 
+fn valid_kver(kver: &str) -> bool {
+    !kver.is_empty() && !kver.contains('/') && kver != "." && kver != ".."
+}
+
 /// Require `<root>/usr/lib/modules/<kver>/vmlinuz` to exist as a file.
 pub fn vmlinuz_exists(root: &Path, kver: &str) -> Result<(), String> {
-    if kver.is_empty() || kver.contains('/') || kver == "." || kver == ".." {
+    if !valid_kver(kver) {
         return Err(format!("invalid kernel version '{}'", kver));
     }
     let path = vmlinuz_path(root, kver);
@@ -77,17 +81,123 @@ fn nvidia_glcore_versions(root: &Path) -> Vec<String> {
     versions
 }
 
+/// True when an NVIDIA display/3D PCI device is present under `root`.
+fn nvidia_gpu_present(root: &Path) -> bool {
+    let devices = root.join("sys").join("bus").join("pci").join("devices");
+    let entries = match fs::read_dir(&devices) {
+        Ok(entries) => entries,
+        Err(_) => return false,
+    };
+    for entry in entries.flatten() {
+        let device = entry.path();
+        let vendor = fs::read_to_string(device.join("vendor")).unwrap_or_default();
+        if !vendor.trim().eq_ignore_ascii_case("0x10de") {
+            continue;
+        }
+        let class = fs::read_to_string(device.join("class")).unwrap_or_default();
+        if class.trim().starts_with("0x03") {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the nvidia kernel module is installed for the running kernel.
+fn nvidia_module_available(root: &Path, kver: &str) -> bool {
+    if !valid_kver(kver) {
+        return false;
+    }
+    let module_dirs = [
+        root.join("usr/lib/modules").join(kver).join("extramodules"),
+        root.join("usr/lib/modules")
+            .join(kver)
+            .join("kernel/drivers/video"),
+    ];
+    for dir in module_dirs {
+        for suffix in ["ko", "ko.zst", "ko.xz", "ko.gz"] {
+            if dir.join(format!("nvidia.{suffix}")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when the user or kernel command line explicitly disables nvidia.
+fn nvidia_module_blacklisted(root: &Path) -> bool {
+    if let Ok(cmdline) = fs::read_to_string(root.join("proc/cmdline")) {
+        if cmdline
+            .split_whitespace()
+            .any(|arg| arg == "module_blacklist=nvidia" || arg == "modprobe.blacklist=nvidia")
+        {
+            return true;
+        }
+    }
+    for dir in [root.join("etc/modprobe.d"), root.join("usr/lib/modprobe.d")] {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let content = match fs::read_to_string(entry.path()) {
+                Ok(content) => content,
+                Err(_) => continue,
+            };
+            for line in content.lines() {
+                let line = line.split('#').next().unwrap_or("").trim();
+                if line == "blacklist nvidia"
+                    || line.starts_with("install nvidia /bin/false")
+                    || line.starts_with("install nvidia /bin/true")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Require NVIDIA userspace and kernel driver versions to agree.
 ///
-/// Systems without NVIDIA driver files are healthy. If NVIDIA userspace
-/// libraries are installed, the `nvidia` kernel module must be loaded (with
-/// `/sys/module/nvidia/version`) and its version must match the installed
-/// `libnvidia-glcore.so.<version>`.
-pub fn nvidia_matches(root: &Path) -> Result<(), String> {
-    let version_file = root.join("sys").join("module").join("nvidia").join("version");
+/// Supported Pond configurations:
+/// - No NVIDIA userspace libraries installed: healthy.
+/// - NVIDIA userspace libraries installed and the `nvidia` module loaded:
+///   `/sys/module/nvidia/version` must match an installed
+///   `libnvidia-glcore.so.<version>`.
+/// - NVIDIA userspace libraries installed but the module is not loaded:
+///   healthy only when the driver is intentionally inactive (no NVIDIA GPU,
+///   no nvidia module for the running kernel, or nvidia is blacklisted).
+///   Otherwise the driver failed to load and the boot is unhealthy.
+pub fn nvidia_matches(root: &Path, kver: &str) -> Result<(), String> {
+    let version_file = root
+        .join("sys")
+        .join("module")
+        .join("nvidia")
+        .join("version");
     let installed_versions = nvidia_glcore_versions(root);
+
+    if installed_versions.is_empty() {
+        if !version_file.exists() {
+            return Ok(());
+        }
+        let version = fs::read_to_string(&version_file)
+            .map_err(|e| format!("cannot read {}: {}", version_file.display(), e))?
+            .trim()
+            .to_string();
+        if version.is_empty() {
+            return Err(format!("{} is empty", version_file.display()));
+        }
+        return Err(format!(
+            "NVIDIA module version {} is loaded but no libnvidia-glcore.so.* is installed",
+            version
+        ));
+    }
+
     if !version_file.exists() {
-        if installed_versions.is_empty() {
+        if !nvidia_gpu_present(root)
+            || !nvidia_module_available(root, kver)
+            || nvidia_module_blacklisted(root)
+        {
             return Ok(());
         }
         let found: Vec<String> = installed_versions
@@ -100,6 +210,7 @@ pub fn nvidia_matches(root: &Path) -> Result<(), String> {
             version_file.display()
         ));
     }
+
     let version = fs::read_to_string(&version_file)
         .map_err(|e| format!("cannot read {}: {}", version_file.display(), e))?
         .trim()
@@ -108,18 +219,17 @@ pub fn nvidia_matches(root: &Path) -> Result<(), String> {
         return Err(format!("{} is empty", version_file.display()));
     }
 
-    if installed_versions.iter().any(|installed| installed == &version) {
+    if installed_versions
+        .iter()
+        .any(|installed| installed == &version)
+    {
         return Ok(());
     }
     Err(format!(
         "NVIDIA module version {} does not match libnvidia-glcore.so.{} (found versions: {})",
         version,
         version,
-        if installed_versions.is_empty() {
-            "none".to_string()
-        } else {
-            installed_versions.join(", ")
-        }
+        installed_versions.join(", ")
     ))
 }
 
@@ -138,7 +248,7 @@ pub fn run_checks(root: &Path, kver: &str, mounts_path: &Path) -> Vec<CheckOutco
         CheckOutcome {
             name: "nvidia",
             description: format!("NVIDIA module/library match under {}", root.display()),
-            result: nvidia_matches(root),
+            result: nvidia_matches(root, kver),
         },
     ]
 }
@@ -168,6 +278,39 @@ mod tests {
         dir
     }
 
+    fn write_file(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn add_nvidia_gpu(root: &Path) {
+        let device = root.join("sys/bus/pci/devices/0000:01:00.0");
+        write_file(&device.join("vendor"), "0x10de\n");
+        write_file(&device.join("class"), "0x030000\n");
+    }
+
+    fn add_nvidia_module(root: &Path, kver: &str) {
+        let module = root
+            .join("usr/lib/modules")
+            .join(kver)
+            .join("extramodules/nvidia.ko.zst");
+        write_file(&module, "module");
+    }
+
+    fn add_nvidia_userspace(root: &Path, version: &str) {
+        let lib = root
+            .join("usr/lib")
+            .join(format!("libnvidia-glcore.so.{version}"));
+        write_file(&lib, "driver");
+    }
+
+    fn add_loaded_nvidia_module(root: &Path, version: &str) {
+        write_file(
+            &root.join("sys/module/nvidia/version"),
+            &format!("{version}\n"),
+        );
+    }
+
     #[test]
     fn mount_options_are_checked() {
         let dir = temp_root("mounts");
@@ -193,38 +336,84 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_version_must_match_when_present() {
-        let dir = temp_root("nvidia");
-        // No NVIDIA driver files and no nvidia module -> healthy system.
-        assert!(nvidia_matches(&dir).is_ok());
-
-        let sys_dir = dir.join("sys/module/nvidia");
-        fs::create_dir_all(&sys_dir).unwrap();
-        fs::write(sys_dir.join("version"), "570.124.04\n").unwrap();
-        let lib_dir = dir.join("usr/lib");
-        fs::create_dir_all(&lib_dir).unwrap();
-        assert!(nvidia_matches(&dir).is_err());
-
-        fs::write(lib_dir.join("libnvidia-glcore.so.565.1"), b"old").unwrap();
-        assert!(nvidia_matches(&dir).is_err());
-
-        fs::write(lib_dir.join("libnvidia-glcore.so.570.124.04"), b"new").unwrap();
-        assert!(nvidia_matches(&dir).is_ok());
+    fn no_nvidia_driver_is_healthy() {
+        let dir = temp_root("nvidia-none");
+        assert!(nvidia_matches(&dir, "7.3.8-pond1").is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn nvidia_installed_but_module_not_loaded_fails() {
-        let dir = temp_root("nvidia-not-loaded");
-        let lib_dir = dir.join("usr/lib");
-        fs::create_dir_all(&lib_dir).unwrap();
-        fs::write(lib_dir.join("libnvidia-glcore.so.570.124.04"), b"driver").unwrap();
+    fn nvidia_version_must_match_when_loaded() {
+        let dir = temp_root("nvidia-match");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_loaded_nvidia_module(&dir, "570.124.04");
+        assert!(nvidia_matches(&dir, kver).is_ok());
 
-        let error = nvidia_matches(&dir).unwrap_err();
+        add_loaded_nvidia_module(&dir, "565.1");
+        assert!(nvidia_matches(&dir, kver).is_err());
+
+        add_nvidia_userspace(&dir, "565.1");
+        assert!(nvidia_matches(&dir, kver).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loaded_module_without_userspace_fails() {
+        let dir = temp_root("nvidia-no-userspace");
+        add_loaded_nvidia_module(&dir, "570.124.04");
+        assert!(nvidia_matches(&dir, "7.3.8-pond1").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvidia_installed_but_module_not_loaded_fails_when_active() {
+        let dir = temp_root("nvidia-not-loaded");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_gpu(&dir);
+        add_nvidia_module(&dir, kver);
+
+        let error = nvidia_matches(&dir, kver).unwrap_err();
         assert!(
             error.contains("nvidia kernel module is not loaded"),
             "unexpected error: {error}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvidia_userspace_without_gpu_is_intentionally_inactive() {
+        let dir = temp_root("nvidia-no-gpu");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_module(&dir, kver);
+        assert!(nvidia_matches(&dir, kver).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvidia_userspace_without_kernel_module_is_intentionally_inactive() {
+        let dir = temp_root("nvidia-no-module");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_gpu(&dir);
+        assert!(nvidia_matches(&dir, kver).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blacklisted_nvidia_is_intentionally_inactive() {
+        let dir = temp_root("nvidia-blacklisted");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_gpu(&dir);
+        add_nvidia_module(&dir, kver);
+        write_file(
+            &dir.join("etc/modprobe.d/blacklist.conf"),
+            "blacklist nvidia\n",
+        );
+        assert!(nvidia_matches(&dir, kver).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

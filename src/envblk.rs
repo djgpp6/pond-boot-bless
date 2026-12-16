@@ -178,6 +178,15 @@ impl EnvBlock {
     /// then fsync the parent directory.
     pub fn write_atomic(&self, path: &Path) -> Result<(), String> {
         let bytes = self.to_bytes()?;
+        self.write_atomic_with(path, &bytes, |file, bytes| {
+            file.write_all(bytes).and_then(|_| file.sync_all())
+        })
+    }
+
+    fn write_atomic_with<F>(&self, path: &Path, bytes: &[u8], write_temp: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+    {
         let parent: PathBuf = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
@@ -204,9 +213,7 @@ impl EnvBlock {
                 .open(&candidate)
             {
                 Ok(mut file) => {
-                    let write_result = file
-                        .write_all(&bytes)
-                        .and_then(|_| file.sync_all());
+                    let write_result = write_temp(&mut file, bytes);
                     if let Err(e) = write_result {
                         let _ = fs::remove_file(&candidate);
                         return Err(format!(
@@ -239,8 +246,13 @@ impl EnvBlock {
             ));
         }
 
-        let dir = File::open(&parent)
-            .map_err(|e| format!("cannot open directory {} for fsync: {}", parent.display(), e))?;
+        let dir = File::open(&parent).map_err(|e| {
+            format!(
+                "cannot open directory {} for fsync: {}",
+                parent.display(),
+                e
+            )
+        })?;
         dir.sync_all()
             .map_err(|e| format!("cannot fsync directory {}: {}", parent.display(), e))?;
         Ok(())
@@ -379,6 +391,70 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(tmp_files.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_temp_write_preserves_existing_block() {
+        let dir = temp_dir("interrupted");
+        let path = dir.join("grubenv");
+
+        let mut original = EnvBlock::new();
+        original.set(STATE_KEY, "idle").unwrap();
+        original.write_atomic(&path).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let mut next = EnvBlock::new();
+        next.set(STATE_KEY, "pending").unwrap();
+        let bytes = next.to_bytes().unwrap();
+        let error = next
+            .write_atomic_with(&path, &bytes, |file, bytes| {
+                file.write_all(&bytes[..16])?;
+                Err(std::io::Error::other("simulated interruption"))
+            })
+            .unwrap_err();
+        assert!(error.contains("simulated interruption"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let tmp_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(tmp_files.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_rename_cleans_up_temp_file() {
+        let dir = temp_dir("rename");
+        let target = dir.join("grubenv");
+        fs::create_dir(&target).unwrap();
+
+        let mut env = EnvBlock::new();
+        env.set(STATE_KEY, "idle").unwrap();
+        assert!(env.write_atomic(&target).is_err());
+        assert!(target.is_dir());
+        let tmp_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(tmp_files.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_temp_file_does_not_affect_existing_block() {
+        let dir = temp_dir("stale-temp");
+        let path = dir.join("grubenv");
+
+        let mut env = EnvBlock::new();
+        env.set(STATE_KEY, "pending").unwrap();
+        env.write_atomic(&path).unwrap();
+        fs::write(dir.join(".grubenv.tmp.99999.0"), b"partial").unwrap();
+
+        let parsed = EnvBlock::from_file(&path).unwrap();
+        assert_eq!(parsed.get(STATE_KEY), Some("pending"));
         let _ = fs::remove_dir_all(&dir);
     }
 

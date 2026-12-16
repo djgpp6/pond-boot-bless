@@ -1,0 +1,88 @@
+name: Validate pond-boot-bless
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out pond-boot-bless
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: rustfmt --edition 2021 --check --config skip_children=true src/envblk.rs src/health.rs src/main.rs
+
+      - name: Run Rust tests
+        run: cargo test --locked --offline
+
+      - name: Validate systemd units
+        run: |
+          cargo build --locked --offline
+          sudo install -Dm755 target/debug/pond-boot-bless /usr/bin/pond-boot-bless
+          systemd-analyze verify \
+            systemd/pond-boot-bless.service \
+            systemd/pond-boot-health.service
+
+  qemu-rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out pond-boot-bless
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install QEMU and GRUB test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            binutils dosfstools grub-efi-amd64-bin mtools ovmf qemu-system-x86
+
+      - name: Run QEMU rollback test
+        env:
+          POND_REQUIRE_QEMU_TEST: "1"
+        run: |
+          cargo build --locked --offline
+          sh tests/qemu_rollback_test.sh
+
+  fat32-atomic:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out pond-boot-bless
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install FAT32 test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            dosfstools grub-common mtools
+
+      - name: Run FAT32 atomic environment-block test
+        env:
+          POND_REQUIRE_FAT32_TEST: "1"
+          POND_BOOT_BLESS_BIN: ${{ github.workspace }}/target/debug/pond-boot-bless
+        run: |
+          cargo build --locked --offline
+          sudo --preserve-env=POND_REQUIRE_FAT32_TEST,POND_BOOT_BLESS_BIN \
+            sh tests/fat32_atomic_test.sh

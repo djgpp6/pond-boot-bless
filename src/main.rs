@@ -103,10 +103,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[String]) -> Result<u8, CliError> {
     if args.is_empty() {
-        return Err(CliError::usage(format!(
-            "missing subcommand\n\n{}",
-            USAGE
-        )));
+        return Err(CliError::usage(format!("missing subcommand\n\n{}", USAGE)));
     }
     if args[0] == "--help" || args[0] == "-h" {
         print!("{}", USAGE);
@@ -164,8 +161,7 @@ fn cmd_init(args: &[String]) -> Result<u8, CliError> {
     }
 
     let mut env = EnvBlock::new();
-    env.set(STATE_KEY, "idle")
-        .map_err(CliError::runtime)?;
+    env.set(STATE_KEY, "idle").map_err(CliError::runtime)?;
     env.write_atomic(&env_path).map_err(CliError::runtime)?;
     println!("initialized {} (state=idle)", env_path.display());
     Ok(0)
@@ -636,7 +632,10 @@ submenu 'Advanced options for Pond' --id 'gnulinux-advanced' {
         let env = EnvBlock::from_file(&env_path).unwrap();
         assert_eq!(env.get(STATE_KEY), Some("pending"));
         assert_eq!(env.get(TARGET_KEY), Some("gnulinux-linux-pond-simple"));
-        assert_eq!(env.get(FALLBACK_KEY), Some("gnulinux-linux-pond-lts-simple"));
+        assert_eq!(
+            env.get(FALLBACK_KEY),
+            Some("gnulinux-linux-pond-lts-simple")
+        );
         assert_eq!(env.get(ID_KEY), Some("gen-auto-1"));
         assert_eq!(fs::read(&env_path).unwrap().len(), envblk::BLOCK_SIZE);
 
@@ -669,9 +668,77 @@ submenu 'Pond snapshots' --id 'pond-snapshots' {
         let env = EnvBlock::from_file(&env_path).unwrap();
         assert_eq!(env.get(STATE_KEY), Some("pending"));
         assert_eq!(env.get(TARGET_KEY), Some("pond-main"));
-        assert_eq!(env.get(FALLBACK_KEY), Some("pond-snapshots>pond-snapshot-1"));
+        assert_eq!(
+            env.get(FALLBACK_KEY),
+            Some("pond-snapshots>pond-snapshot-1")
+        );
         assert_eq!(env.get(ID_KEY), None);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bless_turns_trying_into_idle_without_marker() {
+        let dir = temp_dir("bless-trying");
+        let env_path = dir.join("grubenv");
+        let marker = dir.join("marker");
+        let mut env = EnvBlock::new();
+        env.set(STATE_KEY, "trying").unwrap();
+        env.write_atomic(&env_path).unwrap();
+
+        let args = vec![
+            "--env".to_string(),
+            env_path.to_string_lossy().to_string(),
+            "--marker".to_string(),
+            marker.to_string_lossy().to_string(),
+        ];
+        assert_eq!(cmd_bless(&args).unwrap(), 0);
+        let env = EnvBlock::from_file(&env_path).unwrap();
+        assert_eq!(env.get(STATE_KEY), Some("idle"));
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bless_on_fallback_writes_marker_and_keeps_state() {
+        let dir = temp_dir("bless-fallback");
+        let env_path = dir.join("grubenv");
+        let marker = dir.join("marker");
+        let mut env = EnvBlock::new();
+        env.set(STATE_KEY, "fallback").unwrap();
+        env.write_atomic(&env_path).unwrap();
+
+        let args = vec![
+            "--env".to_string(),
+            env_path.to_string_lossy().to_string(),
+            "--marker".to_string(),
+            marker.to_string_lossy().to_string(),
+        ];
+        assert_eq!(cmd_bless(&args).unwrap(), 0);
+        let env = EnvBlock::from_file(&env_path).unwrap();
+        assert_eq!(env.get(STATE_KEY), Some("fallback"));
+        assert!(marker.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_resets_state_and_removes_trial_fields() {
+        let dir = temp_dir("clear");
+        let env_path = dir.join("grubenv");
+        let mut env = EnvBlock::new();
+        env.set(STATE_KEY, "pending").unwrap();
+        env.set(TARGET_KEY, "trial").unwrap();
+        env.set(FALLBACK_KEY, "fallback").unwrap();
+        env.set(ID_KEY, "gen-1").unwrap();
+        env.write_atomic(&env_path).unwrap();
+
+        let args = vec!["--env".to_string(), env_path.to_string_lossy().to_string()];
+        assert_eq!(cmd_clear(&args).unwrap(), 0);
+        let env = EnvBlock::from_file(&env_path).unwrap();
+        assert_eq!(env.get(STATE_KEY), Some("idle"));
+        assert_eq!(env.get(TARGET_KEY), None);
+        assert_eq!(env.get(FALLBACK_KEY), None);
+        assert_eq!(env.get(ID_KEY), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }
