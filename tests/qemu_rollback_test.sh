@@ -14,11 +14,18 @@
 # never called by the test configuration.
 #
 # If QEMU, OVMF firmware, mtools or GRUB tools are missing the script prints
-# SKIP and exits 0. Static and unit checks still apply.
+# SKIP and exits 0. Set POND_REQUIRE_QEMU_TEST=1 (or run under CI) to make
+# missing dependencies a hard failure instead.
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-BIN="$ROOT/target/debug/pond-boot-bless"
+if [ -n "${POND_BOOT_BLESS_BIN:-}" ]; then
+  BIN="$POND_BOOT_BLESS_BIN"
+elif [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  BIN="$CARGO_TARGET_DIR/debug/pond-boot-bless"
+else
+  BIN="$ROOT/target/debug/pond-boot-bless"
+fi
 
 # Pond's exact 29 GRUB modules from grub/PKGBUILD _efi_modules.
 POND_MODULES="normal configfile echo test search linux chain efifwsetup loadenv efibootnext reboot part_gpt part_msdos fat btrfs ext2 gfxterm gfxmenu png font efi_gop all_video memdisk tar search_fs_uuid boot gzio gettext terminal"
@@ -52,6 +59,10 @@ if [ -z "$OVMF_CODE" ]; then
 fi
 
 if [ -n "$missing" ]; then
+  if [ "${POND_REQUIRE_QEMU_TEST:-0}" = "1" ] || [ -n "${CI:-}" ]; then
+    echo "FAIL: QEMU rollback test cannot run; missing:$missing" >&2
+    exit 1
+  fi
   echo "SKIP: QEMU rollback test not run; missing:$missing"
   exit 0
 fi

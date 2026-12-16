@@ -56,12 +56,49 @@ pub fn vmlinuz_exists(root: &Path, kver: &str) -> Result<(), String> {
     }
 }
 
-/// When the NVIDIA module is loaded (`/sys/module/nvidia/version` exists),
-/// require `/usr/lib/libnvidia-glcore.so.<version>` to match its version.
+/// Versions of `libnvidia-glcore.so.*` installed under `root/usr/lib*`.
+fn nvidia_glcore_versions(root: &Path) -> Vec<String> {
+    let lib_dirs = [root.join("usr").join("lib"), root.join("usr").join("lib64")];
+    let mut versions: Vec<String> = Vec::new();
+    for dir in &lib_dirs {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some(ver) = name.strip_prefix("libnvidia-glcore.so.") {
+                versions.push(ver.to_string());
+            }
+        }
+    }
+    versions.sort();
+    versions.dedup();
+    versions
+}
+
+/// Require NVIDIA userspace and kernel driver versions to agree.
+///
+/// Systems without NVIDIA driver files are healthy. If NVIDIA userspace
+/// libraries are installed, the `nvidia` kernel module must be loaded (with
+/// `/sys/module/nvidia/version`) and its version must match the installed
+/// `libnvidia-glcore.so.<version>`.
 pub fn nvidia_matches(root: &Path) -> Result<(), String> {
     let version_file = root.join("sys").join("module").join("nvidia").join("version");
+    let installed_versions = nvidia_glcore_versions(root);
     if !version_file.exists() {
-        return Ok(());
+        if installed_versions.is_empty() {
+            return Ok(());
+        }
+        let found: Vec<String> = installed_versions
+            .iter()
+            .map(|ver| format!("libnvidia-glcore.so.{}", ver))
+            .collect();
+        return Err(format!(
+            "NVIDIA driver is installed ({}) but {} is missing; the nvidia kernel module is not loaded",
+            found.join(", "),
+            version_file.display()
+        ));
     }
     let version = fs::read_to_string(&version_file)
         .map_err(|e| format!("cannot read {}: {}", version_file.display(), e))?
@@ -71,34 +108,17 @@ pub fn nvidia_matches(root: &Path) -> Result<(), String> {
         return Err(format!("{} is empty", version_file.display()));
     }
 
-    let expected = format!("libnvidia-glcore.so.{}", version);
-    let lib_dirs = [root.join("usr").join("lib"), root.join("usr").join("lib64")];
-    let mut found_versions: Vec<String> = Vec::new();
-
-    for dir in &lib_dirs {
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == expected {
-                return Ok(());
-            }
-            if let Some(ver) = name.strip_prefix("libnvidia-glcore.so.") {
-                found_versions.push(ver.to_string());
-            }
-        }
+    if installed_versions.iter().any(|installed| installed == &version) {
+        return Ok(());
     }
-
     Err(format!(
-        "NVIDIA module version {} does not match {} (found versions: {})",
+        "NVIDIA module version {} does not match libnvidia-glcore.so.{} (found versions: {})",
         version,
-        expected,
-        if found_versions.is_empty() {
+        version,
+        if installed_versions.is_empty() {
             "none".to_string()
         } else {
-            found_versions.join(", ")
+            installed_versions.join(", ")
         }
     ))
 }
@@ -175,7 +195,7 @@ mod tests {
     #[test]
     fn nvidia_version_must_match_when_present() {
         let dir = temp_root("nvidia");
-        // No /sys/module/nvidia/version -> skipped.
+        // No NVIDIA driver files and no nvidia module -> healthy system.
         assert!(nvidia_matches(&dir).is_ok());
 
         let sys_dir = dir.join("sys/module/nvidia");
@@ -190,6 +210,21 @@ mod tests {
 
         fs::write(lib_dir.join("libnvidia-glcore.so.570.124.04"), b"new").unwrap();
         assert!(nvidia_matches(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvidia_installed_but_module_not_loaded_fails() {
+        let dir = temp_root("nvidia-not-loaded");
+        let lib_dir = dir.join("usr/lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(lib_dir.join("libnvidia-glcore.so.570.124.04"), b"driver").unwrap();
+
+        let error = nvidia_matches(&dir).unwrap_err();
+        assert!(
+            error.contains("nvidia kernel module is not loaded"),
+            "unexpected error: {error}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
