@@ -176,6 +176,38 @@ fn modprobe_line_disables_nvidia(line: &str) -> bool {
     }
 }
 
+/// Return active `*.conf` paths across `modprobe.d(5)` search directories in
+/// precedence order, skipping backups and letting higher-priority filenames
+/// shadow lower-priority ones.
+fn effective_modprobe_conf_files(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut files = Vec::new();
+    for rel_dir in [
+        "etc/modprobe.d",
+        "run/modprobe.d",
+        "usr/local/lib/modprobe.d",
+        "usr/lib/modprobe.d",
+    ] {
+        let entries = match fs::read_dir(root.join(rel_dir)) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        let mut dir_entries: Vec<_> = entries.flatten().collect();
+        dir_entries.sort_by_key(|entry| entry.file_name());
+        for entry in dir_entries {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("conf") {
+                continue;
+            }
+            if !seen.insert(entry.file_name()) {
+                continue;
+            }
+            files.push(path);
+        }
+    }
+    files
+}
+
 /// True when the user or kernel command line explicitly disables nvidia.
 fn nvidia_explicitly_disabled(root: &Path) -> bool {
     if let Ok(cmdline) = fs::read_to_string(root.join("proc/cmdline")) {
@@ -183,19 +215,12 @@ fn nvidia_explicitly_disabled(root: &Path) -> bool {
             return true;
         }
     }
-    for dir in [root.join("etc/modprobe.d"), root.join("usr/lib/modprobe.d")] {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => continue,
+    for path in effective_modprobe_conf_files(root) {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let content = match fs::read_to_string(entry.path()) {
-                Ok(content) => content,
-                Err(_) => continue,
-            };
-            if content.lines().any(modprobe_line_disables_nvidia) {
-                return true;
-            }
+        if content.lines().any(modprobe_line_disables_nvidia) {
+            return true;
         }
     }
     false
@@ -532,5 +557,62 @@ mod tests {
         );
         assert!(nvidia_matches(&dir, kver).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_conf_modprobe_backups_do_not_disable_nvidia() {
+        let dir = temp_root("nvidia-modprobe-backup");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_gpu(&dir);
+        write_file(
+            &dir.join("etc/modprobe.d/nvidia.conf.pacsave"),
+            "blacklist nvidia\n",
+        );
+        write_file(
+            &dir.join("usr/lib/modprobe.d/blacklist.conf.bak"),
+            "blacklist nvidia\n",
+        );
+        assert!(nvidia_matches(&dir, kver).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn higher_precedence_modprobe_conf_overrides_lower_blacklist() {
+        let dir = temp_root("nvidia-modprobe-precedence");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_gpu(&dir);
+        write_file(
+            &dir.join("usr/lib/modprobe.d/nvidia.conf"),
+            "blacklist nvidia\n",
+        );
+        write_file(&dir.join("etc/modprobe.d/nvidia.conf"), "");
+        assert!(nvidia_matches(&dir, kver).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_and_usr_local_modprobe_conf_disable_nvidia() {
+        let dir = temp_root("nvidia-modprobe-run-local");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_gpu(&dir);
+        write_file(
+            &dir.join("run/modprobe.d/blacklist.conf"),
+            "blacklist nvidia\n",
+        );
+        assert!(nvidia_matches(&dir, kver).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir2 = temp_root("nvidia-modprobe-usr-local");
+        add_nvidia_userspace(&dir2, "570.124.04");
+        add_nvidia_gpu(&dir2);
+        write_file(
+            &dir2.join("usr/local/lib/modprobe.d/blacklist.conf"),
+            "blacklist nvidia\n",
+        );
+        assert!(nvidia_matches(&dir2, kver).is_ok());
+        let _ = fs::remove_dir_all(&dir2);
     }
 }
