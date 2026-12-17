@@ -172,7 +172,7 @@ put_env() {
 }
 
 get_env() {
-  mcopy -o -i "$ESP_IMG" ::/EFI/pond/grubenv "$ENV_HOST"
+  mcopy -n -o -i "$ESP_IMG" ::/EFI/pond/grubenv "$ENV_HOST"
 }
 
 assert_state() {
