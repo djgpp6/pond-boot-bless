@@ -249,6 +249,9 @@ fn cmd_init(args: &[String]) -> Result<u8, CliError> {
     let mut env = EnvBlock::new();
     env.set(STATE_KEY, "idle").map_err(CliError::runtime)?;
     env.write_atomic(&env_path).map_err(CliError::runtime)?;
+    eprintln!(
+        "warning: clearing rollback state disables fallback protection and boots the newest kernel directly"
+    );
     println!("initialized {} (state=idle)", env_path.display());
     Ok(0)
 }
@@ -634,7 +637,7 @@ fn cmd_notify_rollback(args: &[String]) -> Result<u8, CliError> {
     }
 
     let summary = "Pond Boot Rollback";
-    let body = "Your previous update failed boot health checks, so Pond booted the fallback kernel. Install a fix or run 'sudo pond-boot-bless clear' once ready.";
+    let body = "Your previous update failed boot health checks, so Pond booted the fallback kernel. Retry the update and restart to arm a new protected trial.";
     eprintln!("warning: {summary}: {body}");
     let _ = std::process::Command::new("notify-send")
         .args(["--urgency=critical", summary, body])
