@@ -1,0 +1,11 @@
+[Unit]
+Description=Notify user after automatic Pond boot rollback
+ConditionPathExists=/run/pond-boot-rolled-back
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/pond-boot-bless notify-rollback
+
+[Install]
+WantedBy=graphical-session.target

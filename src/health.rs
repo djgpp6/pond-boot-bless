@@ -60,8 +60,13 @@ pub fn vmlinuz_exists(root: &Path, kver: &str) -> Result<(), String> {
     }
 }
 
-/// Versions of `libnvidia-glcore.so.*` installed under `root/usr/lib*`.
-fn nvidia_glcore_versions(root: &Path) -> Vec<String> {
+/// NVIDIA userspace driver versions installed under `root/usr/lib*`.
+fn nvidia_userspace_versions(root: &Path) -> Vec<String> {
+    const PREFIXES: [&str; 3] = [
+        "libnvidia-glcore.so.",
+        "libGLX_nvidia.so.",
+        "libnvidia-ml.so.",
+    ];
     let lib_dirs = [root.join("usr").join("lib"), root.join("usr").join("lib64")];
     let mut versions: Vec<String> = Vec::new();
     for dir in &lib_dirs {
@@ -71,8 +76,12 @@ fn nvidia_glcore_versions(root: &Path) -> Vec<String> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if let Some(ver) = name.strip_prefix("libnvidia-glcore.so.") {
-                versions.push(ver.to_string());
+            for prefix in PREFIXES {
+                if let Some(ver) = name.strip_prefix(prefix) {
+                    if ver.contains('.') {
+                        versions.push(ver.to_string());
+                    }
+                }
             }
         }
     }
@@ -259,7 +268,7 @@ pub fn nvidia_matches(root: &Path, kver: &str) -> Result<(), String> {
         .join("module")
         .join("nvidia")
         .join("version");
-    let installed_versions = nvidia_glcore_versions(root);
+    let installed_versions = nvidia_userspace_versions(root);
 
     if installed_versions.is_empty() {
         if !version_file.exists() {
@@ -614,5 +623,21 @@ mod tests {
         );
         assert!(nvidia_matches(&dir2, kver).is_ok());
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn nvidia_userspace_falls_back_to_libglx_nvidia_when_glcore_missing() {
+        let dir = temp_root("nvidia-glx-fallback");
+        let kver = "7.3.8-pond1";
+        write_file(&dir.join("usr/lib/libGLX_nvidia.so.570.124.04"), "");
+        write_file(&dir.join("usr/lib/libGLX_nvidia.so.1"), "");
+        add_nvidia_gpu(&dir);
+        add_nvidia_module(&dir, kver);
+        write_file(&dir.join("sys/module/nvidia/version"), "570.124.04\n");
+        assert!(nvidia_matches(&dir, kver).is_ok());
+
+        write_file(&dir.join("sys/module/nvidia/version"), "570.86.16\n");
+        assert!(nvidia_matches(&dir, kver).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

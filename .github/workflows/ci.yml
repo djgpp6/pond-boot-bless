@@ -36,6 +36,7 @@ jobs:
           systemd-analyze verify \
             systemd/pond-boot-bless.service \
             systemd/pond-boot-health.service
+          systemd-analyze --user verify systemd/pond-boot-rollback-notify.service
 
   qemu-rollback:
     runs-on: ubuntu-latest

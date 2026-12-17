@@ -25,6 +25,7 @@ Usage:
   pond-boot-bless check  [--root <path>] [--kver <ver>]
   pond-boot-bless bless  [--env <path>] [--marker <path>]
   pond-boot-bless clear  [--env <path>]
+  pond-boot-bless notify-rollback [--marker <path>]
   pond-boot-bless --help
 
 Defaults:
@@ -129,6 +130,7 @@ fn run(args: &[String]) -> Result<u8, CliError> {
         "check" => cmd_check(rest),
         "bless" => cmd_bless(rest),
         "clear" => cmd_clear(rest),
+        "notify-rollback" => cmd_notify_rollback(rest),
         other => Err(CliError::usage(format!(
             "unknown subcommand '{}'\n\n{}",
             other, USAGE
@@ -149,6 +151,10 @@ fn unescape_mount_field(s: &str) -> String {
 fn validate_esp_mount(env_path: &Path, mounts_path: &Path, require_rw: bool) -> Result<(), String> {
     if !env_path.starts_with("/boot/efi") {
         return Ok(());
+    }
+    if mounts_path == Path::new("/proc/mounts") {
+        // Trigger x-systemd.automount before reading /proc/mounts.
+        let _ = fs::metadata("/boot/efi");
     }
     let content = fs::read_to_string(mounts_path).map_err(|e| {
         format!(
@@ -177,7 +183,7 @@ fn validate_esp_mount(env_path: &Path, mounts_path: &Path, require_rw: bool) -> 
         let opts = fields.next().unwrap_or("").to_string();
         if env_path.starts_with(&mnt) {
             let depth = mnt.as_os_str().len();
-            if best.as_ref().is_none_or(|(d, _, _, _)| depth > *d) {
+            if best.as_ref().is_none_or(|(d, _, _, _)| depth >= *d) {
                 best = Some((depth, mnt, fstype, opts));
             }
         }
@@ -606,6 +612,36 @@ fn cmd_bless(args: &[String]) -> Result<u8, CliError> {
     }
 }
 
+fn cmd_notify_rollback(args: &[String]) -> Result<u8, CliError> {
+    let mut marker_path = PathBuf::from(DEFAULT_MARKER);
+    let mut i = 0;
+    while i < args.len() {
+        let (name, inline) = split_long(&args[i]);
+        match name {
+            "--marker" => marker_path = PathBuf::from(take_value(args, &mut i, name, inline)?),
+            _ => {
+                return Err(CliError::usage(format!(
+                    "unknown option '{}' for notify-rollback",
+                    args[i]
+                )))
+            }
+        }
+        i += 1;
+    }
+
+    if !marker_path.exists() {
+        return Ok(0);
+    }
+
+    let summary = "Pond Boot Rollback";
+    let body = "Your previous update failed boot health checks, so Pond booted the fallback kernel. Install a fix or run 'sudo pond-boot-bless clear' once ready.";
+    eprintln!("warning: {summary}: {body}");
+    let _ = std::process::Command::new("notify-send")
+        .args(["--urgency=critical", summary, body])
+        .status();
+    Ok(0)
+}
+
 fn cmd_clear(args: &[String]) -> Result<u8, CliError> {
     let mut env_path = PathBuf::from(DEFAULT_ENV_PATH);
     let mut i = 0;
@@ -904,6 +940,28 @@ menuentry 'Pond LTS' --class pond --id 'pond-lts' {
         assert!(err.message.contains("07_pond_boot_bless"));
         assert!(!env_path.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_esp_mount_prefers_stacked_vfat_over_autofs() {
+        let dir = temp_dir("esp-autofs");
+        let mounts = dir.join("mounts");
+        fs::write(
+            &mounts,
+            "systemd-1 /boot/efi autofs rw,relatime 0 0\n/dev/sda1 /boot/efi vfat rw,relatime 0 0\n",
+        )
+        .unwrap();
+        assert!(validate_esp_mount(Path::new("/boot/efi/EFI/pond/grubenv"), &mounts, true).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_rollback_is_noop_when_marker_missing() {
+        let dir = temp_dir("notify-missing");
+        let marker = dir.join("missing-marker");
+        let args = vec!["--marker".to_string(), marker.to_string_lossy().to_string()];
+        assert_eq!(cmd_notify_rollback(&args).unwrap(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
