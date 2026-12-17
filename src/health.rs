@@ -81,13 +81,13 @@ fn nvidia_glcore_versions(root: &Path) -> Vec<String> {
     versions
 }
 
-/// True when an NVIDIA display/3D PCI device is present under `root`.
-fn nvidia_gpu_present(root: &Path) -> bool {
+fn nvidia_gpu_devices(root: &Path) -> Vec<PathBuf> {
     let devices = root.join("sys").join("bus").join("pci").join("devices");
     let entries = match fs::read_dir(&devices) {
         Ok(entries) => entries,
-        Err(_) => return false,
+        Err(_) => return Vec::new(),
     };
+    let mut found = Vec::new();
     for entry in entries.flatten() {
         let device = entry.path();
         let vendor = fs::read_to_string(device.join("vendor")).unwrap_or_default();
@@ -96,10 +96,33 @@ fn nvidia_gpu_present(root: &Path) -> bool {
         }
         let class = fs::read_to_string(device.join("class")).unwrap_or_default();
         if class.trim().starts_with("0x03") {
-            return true;
+            found.push(device);
         }
     }
-    false
+    found
+}
+
+/// True when an NVIDIA display/3D PCI device is present under `root`.
+fn nvidia_gpu_present(root: &Path) -> bool {
+    !nvidia_gpu_devices(root).is_empty()
+}
+
+/// True when every NVIDIA display/3D GPU is bound to the nouveau driver.
+fn nvidia_gpu_uses_nouveau(root: &Path) -> bool {
+    let devices = nvidia_gpu_devices(root);
+    if devices.is_empty() {
+        return false;
+    }
+    devices.iter().all(|device| {
+        fs::read_link(device.join("driver"))
+            .ok()
+            .and_then(|target| {
+                target
+                    .file_name()
+                    .map(|name| name.to_string_lossy() == "nouveau")
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// True when the nvidia kernel module is installed for the running kernel.
@@ -123,13 +146,40 @@ fn nvidia_module_available(root: &Path, kver: &str) -> bool {
     false
 }
 
+/// True when a kernel command-line blacklist option names nvidia in a
+/// comma-separated module list.
+fn cmdline_blacklists_nvidia(cmdline: &str) -> bool {
+    const PREFIXES: [&str; 3] = [
+        "module_blacklist=",
+        "modprobe.blacklist=",
+        "rd.driver.blacklist=",
+    ];
+    cmdline.split_whitespace().any(|arg| {
+        PREFIXES.iter().any(|prefix| {
+            arg.strip_prefix(prefix)
+                .is_some_and(|list| list.split(',').any(|module| module.trim() == "nvidia"))
+        })
+    })
+}
+
+fn modprobe_line_disables_nvidia(line: &str) -> bool {
+    let line = line.split('#').next().unwrap_or("").trim();
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    match tokens.as_slice() {
+        ["blacklist", module] if *module == "nvidia" => true,
+        ["alias", module, alias] if *module == "nvidia" && *alias == "off" => true,
+        ["install", module, command, ..] if *module == "nvidia" => matches!(
+            *command,
+            "/bin/false" | "/usr/bin/false" | "/bin/true" | "/usr/bin/true"
+        ),
+        _ => false,
+    }
+}
+
 /// True when the user or kernel command line explicitly disables nvidia.
-fn nvidia_module_blacklisted(root: &Path) -> bool {
+fn nvidia_explicitly_disabled(root: &Path) -> bool {
     if let Ok(cmdline) = fs::read_to_string(root.join("proc/cmdline")) {
-        if cmdline
-            .split_whitespace()
-            .any(|arg| arg == "module_blacklist=nvidia" || arg == "modprobe.blacklist=nvidia")
-        {
+        if cmdline_blacklists_nvidia(&cmdline) {
             return true;
         }
     }
@@ -143,18 +193,27 @@ fn nvidia_module_blacklisted(root: &Path) -> bool {
                 Ok(content) => content,
                 Err(_) => continue,
             };
-            for line in content.lines() {
-                let line = line.split('#').next().unwrap_or("").trim();
-                if line == "blacklist nvidia"
-                    || line.starts_with("install nvidia /bin/false")
-                    || line.starts_with("install nvidia /bin/true")
-                {
-                    return true;
-                }
+            if content.lines().any(modprobe_line_disables_nvidia) {
+                return true;
             }
         }
     }
     false
+}
+
+/// True when NVIDIA is intentionally inactive:
+/// - no NVIDIA display/3D GPU is present,
+/// - NVIDIA is explicitly disabled on the kernel command line or in
+///   modprobe.d, or
+/// - every NVIDIA GPU is bound to the nouveau driver.
+///
+/// A missing nvidia.ko is not enough to call the configuration intentionally
+/// inactive: it can also mean the kernel module failed to build or install
+/// for the running kernel.
+///
+/// Keep this policy in sync with package-manager `libpm/src/update.rs`.
+fn nvidia_intentionally_inactive(root: &Path) -> bool {
+    !nvidia_gpu_present(root) || nvidia_explicitly_disabled(root) || nvidia_gpu_uses_nouveau(root)
 }
 
 /// Require NVIDIA userspace and kernel driver versions to agree.
@@ -166,8 +225,9 @@ fn nvidia_module_blacklisted(root: &Path) -> bool {
 ///   `libnvidia-glcore.so.<version>`.
 /// - NVIDIA userspace libraries installed but the module is not loaded:
 ///   healthy only when the driver is intentionally inactive (no NVIDIA GPU,
-///   no nvidia module for the running kernel, or nvidia is blacklisted).
-///   Otherwise the driver failed to load and the boot is unhealthy.
+///   nvidia is explicitly disabled, or every NVIDIA GPU is bound to
+///   nouveau). A missing module for the running kernel is a failure, not
+///   intentional inactivity.
 pub fn nvidia_matches(root: &Path, kver: &str) -> Result<(), String> {
     let version_file = root
         .join("sys")
@@ -194,20 +254,24 @@ pub fn nvidia_matches(root: &Path, kver: &str) -> Result<(), String> {
     }
 
     if !version_file.exists() {
-        if !nvidia_gpu_present(root)
-            || !nvidia_module_available(root, kver)
-            || nvidia_module_blacklisted(root)
-        {
+        if nvidia_intentionally_inactive(root) {
             return Ok(());
         }
         let found: Vec<String> = installed_versions
             .iter()
             .map(|ver| format!("libnvidia-glcore.so.{}", ver))
             .collect();
+        if nvidia_module_available(root, kver) {
+            return Err(format!(
+                "NVIDIA driver is installed ({}) but {} is missing; the nvidia kernel module is not loaded",
+                found.join(", "),
+                version_file.display()
+            ));
+        }
         return Err(format!(
-            "NVIDIA driver is installed ({}) but {} is missing; the nvidia kernel module is not loaded",
+            "NVIDIA driver is installed ({}) but the nvidia kernel module is missing for kernel {} and NVIDIA is not disabled",
             found.join(", "),
-            version_file.display()
+            kver
         ));
     }
 
@@ -311,6 +375,15 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    fn add_nouveau_driver(root: &Path) {
+        use std::os::unix::fs::symlink;
+        let device = root.join("sys/bus/pci/devices/0000:01:00.0");
+        let driver = root.join("sys/bus/pci/drivers/nouveau");
+        fs::create_dir_all(&driver).unwrap();
+        symlink(&driver, device.join("driver")).unwrap();
+    }
+
     #[test]
     fn mount_options_are_checked() {
         let dir = temp_root("mounts");
@@ -393,11 +466,27 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_userspace_without_kernel_module_is_intentionally_inactive() {
+    fn nvidia_userspace_with_missing_kernel_module_fails_when_active() {
         let dir = temp_root("nvidia-no-module");
         let kver = "7.3.8-pond1";
         add_nvidia_userspace(&dir, "570.124.04");
         add_nvidia_gpu(&dir);
+        let error = nvidia_matches(&dir, kver).unwrap_err();
+        assert!(
+            error.contains("nvidia kernel module is missing for kernel"),
+            "unexpected error: {error}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nvidia_userspace_with_nouveau_bound_is_intentionally_inactive() {
+        let dir = temp_root("nvidia-nouveau");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_gpu(&dir);
+        add_nouveau_driver(&dir);
         assert!(nvidia_matches(&dir, kver).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -411,7 +500,35 @@ mod tests {
         add_nvidia_module(&dir, kver);
         write_file(
             &dir.join("etc/modprobe.d/blacklist.conf"),
-            "blacklist nvidia\n",
+            "blacklist   nvidia\n",
+        );
+        assert!(nvidia_matches(&dir, kver).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cmdline_blacklist_parses_comma_separated_modules() {
+        assert!(cmdline_blacklists_nvidia(
+            "root=/dev/sda2 modprobe.blacklist=nouveau,nvidia quiet"
+        ));
+        assert!(cmdline_blacklists_nvidia("module_blacklist=nvidia,nouveau"));
+        assert!(cmdline_blacklists_nvidia(
+            "rd.driver.blacklist=nouveau,nvidia"
+        ));
+        assert!(!cmdline_blacklists_nvidia("modprobe.blacklist=nouveau"));
+        assert!(!cmdline_blacklists_nvidia("module_blacklist=nvidia_uvm"));
+    }
+
+    #[test]
+    fn nvidia_blacklisted_by_comma_separated_cmdline_is_intentionally_inactive() {
+        let dir = temp_root("nvidia-cmdline-blacklist");
+        let kver = "7.3.8-pond1";
+        add_nvidia_userspace(&dir, "570.124.04");
+        add_nvidia_gpu(&dir);
+        add_nvidia_module(&dir, kver);
+        write_file(
+            &dir.join("proc/cmdline"),
+            "root=/dev/sda2 modprobe.blacklist=nouveau,nvidia quiet\n",
         );
         assert!(nvidia_matches(&dir, kver).is_ok());
         let _ = fs::remove_dir_all(&dir);

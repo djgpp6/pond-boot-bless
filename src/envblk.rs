@@ -65,11 +65,11 @@ impl EnvBlock {
         self.entries.retain(|(key, _)| key != name);
     }
 
-    /// Parse an environment block. Blocks larger than 1024 bytes are rejected.
+    /// Parse an environment block. The block must be exactly 1024 bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
-        if data.len() > BLOCK_SIZE {
+        if data.len() != BLOCK_SIZE {
             return Err(format!(
-                "environment block is {} bytes; maximum is {} bytes",
+                "environment block is {} bytes; expected exactly {} bytes",
                 data.len(),
                 BLOCK_SIZE
             ));
@@ -476,6 +476,14 @@ mod tests {
     fn rejects_oversized_input_block() {
         let bytes = vec![b'#'; BLOCK_SIZE + 1];
         assert!(EnvBlock::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_input_block() {
+        let bytes = vec![b'#'; BLOCK_SIZE - 1];
+        assert!(EnvBlock::from_bytes(&bytes).is_err());
+        let header_only = HEADER.to_vec();
+        assert!(EnvBlock::from_bytes(&header_only).is_err());
     }
 
     #[test]

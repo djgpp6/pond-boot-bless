@@ -158,9 +158,16 @@ echo "== TEST: failed write preserves existing block on FAT32 =="
 BEFORE="$(sha256sum "$ENV" | awk '{print $1}')"
 
 # Fill the filesystem so creating/writing the temporary block fails.
+# Shrink the write size until even a single-byte append fails, then verify
+# that no space remains. This is deterministic for every FAT cluster size.
 FILLER="$MNT/filler"
-dd if=/dev/zero of="$FILLER" bs=1M 2>/dev/null || true
-while dd if=/dev/zero bs=64K count=1 >> "$FILLER" 2>/dev/null; do :; done
+dd if=/dev/zero of="$FILLER" bs=1M status=none 2>/dev/null || true
+for block_size in 64K 4K 512 1; do
+  while dd if=/dev/zero bs="$block_size" count=1 status=none >> "$FILLER" 2>/dev/null; do :; done
+done
+if dd if=/dev/zero bs=1 count=1 status=none >> "$FILLER" 2>/dev/null; then
+  fail "could not fill FAT32 filesystem: space remained for another byte"
+fi
 
 if "$BIN" arm --target trial-entry --fallback fallback-entry --id gen-full \
   --grub-cfg "$GRUB_CFG" --env "$ENV" >/dev/null 2>"$WORK/full.err"; then
