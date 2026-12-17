@@ -196,6 +196,17 @@ run_qemu() {
     -net none > "$log" 2>&1 || true
 }
 
+run_qemu_ro() {
+  log="$1"
+  cp "$OVMF_VARS" "$VARS_COPY"
+  timeout 60 qemu-system-x86_64 \
+    -machine q35 -m 256 -nographic -no-reboot \
+    -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+    -drive if=pflash,format=raw,file="$VARS_COPY" \
+    -drive if=none,id=esp_ro,format=raw,readonly=on,file="$ESP_IMG" -device virtio-blk-pci,drive=esp_ro \
+    -net none > "$log" 2>&1 || true
+}
+
 assert_log() {
   log="$1"
   wanted="$2"
@@ -259,5 +270,16 @@ assert_log "$WORK/boot_bless2.log" "PICKED=trial-entry"
 assert_state idle
 [ ! -e "$MARKER" ] || fail "idle boot wrote fallback marker"
 echo "Blessed Boot 2: stays idle, PICKED=trial-entry"
+
+echo "== TEST: read-only ESP save_env failure refuses trial boot =="
+"$BIN" clear --env "$ENV_HOST" >/dev/null
+"$BIN" arm --target trial-entry --fallback fallback-entry --id gen-ro \
+  --grub-cfg "$WORK/grub.cfg" --env "$ENV_HOST" >/dev/null
+put_env
+run_qemu_ro "$WORK/boot_ro.log"
+assert_log "$WORK/boot_ro.log" "failed to persist trying state"
+assert_log "$WORK/boot_ro.log" "PICKED=fallback-entry"
+assert_state pending
+echo "Read-only ESP: refused trial boot, PICKED=fallback-entry, state stayed pending"
 
 echo "PASS: QEMU rollback test"

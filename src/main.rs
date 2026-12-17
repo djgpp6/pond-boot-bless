@@ -136,6 +136,85 @@ fn run(args: &[String]) -> Result<u8, CliError> {
     }
 }
 
+fn unescape_mount_field(s: &str) -> String {
+    s.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// When operating on the default `/boot/efi` ESP path, verify that `/boot/efi`
+/// is an actual FAT mountpoint (not a directory on the root filesystem) and,
+/// for mutating operations, that it is mounted read-write.
+fn validate_esp_mount(env_path: &Path, mounts_path: &Path, require_rw: bool) -> Result<(), String> {
+    if !env_path.starts_with("/boot/efi") {
+        return Ok(());
+    }
+    let content = fs::read_to_string(mounts_path).map_err(|e| {
+        format!(
+            "cannot read {} to verify ESP mount for {}: {}",
+            mounts_path.display(),
+            env_path.display(),
+            e
+        )
+    })?;
+
+    let mut best: Option<(usize, PathBuf, String, String)> = None;
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let _dev = match fields.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        let mnt = match fields.next() {
+            Some(v) => PathBuf::from(unescape_mount_field(v)),
+            None => continue,
+        };
+        let fstype = match fields.next() {
+            Some(v) => v.to_string(),
+            None => continue,
+        };
+        let opts = fields.next().unwrap_or("").to_string();
+        if env_path.starts_with(&mnt) {
+            let depth = mnt.as_os_str().len();
+            if best.as_ref().is_none_or(|(d, _, _, _)| depth > *d) {
+                best = Some((depth, mnt, fstype, opts));
+            }
+        }
+    }
+
+    let (_, mnt, fstype, opts) = best.ok_or_else(|| {
+        format!(
+            "no mountpoint found for {} in {}",
+            env_path.display(),
+            mounts_path.display()
+        )
+    })?;
+    if !mnt.starts_with("/boot/efi") {
+        return Err(format!(
+            "/boot/efi is not mounted (resolved {} to {} on {}); refusing to use unmounted root directory",
+            env_path.display(),
+            mnt.display(),
+            fstype
+        ));
+    }
+    if !matches!(fstype.as_str(), "vfat" | "fat" | "msdos") {
+        return Err(format!(
+            "ESP mount {} has filesystem '{}'; expected FAT (vfat/fat/msdos)",
+            mnt.display(),
+            fstype
+        ));
+    }
+    if require_rw && opts.split(',').any(|o| o == "ro") {
+        return Err(format!(
+            "ESP mount {} is read-only ({}); cannot persist boot state",
+            mnt.display(),
+            opts
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_init(args: &[String]) -> Result<u8, CliError> {
     let mut env_path = PathBuf::from(DEFAULT_ENV_PATH);
     let mut i = 0;
@@ -153,6 +232,7 @@ fn cmd_init(args: &[String]) -> Result<u8, CliError> {
         i += 1;
     }
 
+    validate_esp_mount(&env_path, Path::new("/proc/mounts"), true).map_err(CliError::runtime)?;
     if env_path.exists() {
         return Err(CliError::runtime(format!(
             "environment block {} already exists; use clear to reset it",
@@ -214,6 +294,7 @@ fn cmd_status(args: &[String]) -> Result<u8, CliError> {
         i += 1;
     }
 
+    validate_esp_mount(&env_path, Path::new("/proc/mounts"), false).map_err(CliError::runtime)?;
     let env = EnvBlock::from_file(&env_path).map_err(CliError::runtime)?;
     if json {
         println!(
@@ -277,6 +358,7 @@ fn cmd_arm(args: &[String]) -> Result<u8, CliError> {
         }
     }
 
+    validate_esp_mount(&env_path, Path::new("/proc/mounts"), true).map_err(CliError::runtime)?;
     grubcfg::validate_ids_from_file(&grub_cfg, &[target.as_str(), fallback.as_str()])
         .map_err(CliError::runtime)?;
 
@@ -341,6 +423,7 @@ fn cmd_arm_auto(args: &[String]) -> Result<u8, CliError> {
         }
     }
 
+    validate_esp_mount(&env_path, Path::new("/proc/mounts"), true).map_err(CliError::runtime)?;
     let content = fs::read_to_string(&grub_cfg).map_err(|e| {
         CliError::runtime(format!(
             "cannot read grub.cfg {}: {}",
@@ -458,6 +541,7 @@ fn cmd_bless(args: &[String]) -> Result<u8, CliError> {
         i += 1;
     }
 
+    validate_esp_mount(&env_path, Path::new("/proc/mounts"), true).map_err(CliError::runtime)?;
     if !env_path.exists() {
         println!(
             "no environment block at {}: nothing to bless",
@@ -533,6 +617,7 @@ fn cmd_clear(args: &[String]) -> Result<u8, CliError> {
         i += 1;
     }
 
+    validate_esp_mount(&env_path, Path::new("/proc/mounts"), true).map_err(CliError::runtime)?;
     let mut env = if env_path.exists() {
         EnvBlock::from_file(&env_path).map_err(CliError::runtime)?
     } else {
@@ -739,6 +824,43 @@ submenu 'Pond snapshots' --id 'pond-snapshots' {
         assert_eq!(env.get(TARGET_KEY), None);
         assert_eq!(env.get(FALLBACK_KEY), None);
         assert_eq!(env.get(ID_KEY), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_esp_mount_accepts_rw_vfat_and_rejects_unmounted_or_nonfat_or_ro() {
+        let dir = temp_dir("esp-mount");
+        let mounts = dir.join("mounts");
+        let esp_env = Path::new("/boot/efi/EFI/pond/grubenv");
+
+        fs::write(&mounts, "/dev/sda2 / btrfs rw,relatime 0 0\n").unwrap();
+        let err = validate_esp_mount(esp_env, &mounts, true).unwrap_err();
+        assert!(err.contains("not mounted"), "unexpected err: {err}");
+
+        fs::write(
+            &mounts,
+            "/dev/sda2 / btrfs rw,relatime 0 0\n/dev/sda1 /boot/efi ext4 rw,relatime 0 0\n",
+        )
+        .unwrap();
+        let err = validate_esp_mount(esp_env, &mounts, true).unwrap_err();
+        assert!(err.contains("expected FAT"), "unexpected err: {err}");
+
+        fs::write(
+            &mounts,
+            "/dev/sda2 / btrfs rw,relatime 0 0\n/dev/sda1 /boot/efi vfat ro,relatime 0 0\n",
+        )
+        .unwrap();
+        assert!(validate_esp_mount(esp_env, &mounts, false).is_ok());
+        let err = validate_esp_mount(esp_env, &mounts, true).unwrap_err();
+        assert!(err.contains("read-only"), "unexpected err: {err}");
+
+        fs::write(
+            &mounts,
+            "/dev/sda2 / btrfs rw,relatime 0 0\n/dev/sda1 /boot/efi vfat rw,relatime 0 0\n",
+        )
+        .unwrap();
+        assert!(validate_esp_mount(esp_env, &mounts, true).is_ok());
+        assert!(validate_esp_mount(Path::new("/tmp/custom-grubenv"), &mounts, true).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

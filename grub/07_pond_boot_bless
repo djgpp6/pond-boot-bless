@@ -32,8 +32,14 @@ if [ -n "\${pond_esp}" -a -s "\${pond_grubenv}" ]; then
   if [ "\${pond_boot_state}" = "pending" ]; then
     if [ -n "\${pond_boot_target}" ]; then
       set pond_boot_state=trying
-      save_env --file "\${pond_grubenv}" pond_boot_state
-      set default="\${pond_boot_target}"
+      if save_env --file "\${pond_grubenv}" pond_boot_state; then
+        set default="\${pond_boot_target}"
+      else
+        echo "pond-boot-bless: failed to persist trying state; skipping trial boot"
+        if [ -n "\${pond_boot_fallback}" ]; then
+          set default="\${pond_boot_fallback}"
+        fi
+      fi
     else
       set pond_boot_state=idle
       save_env --file "\${pond_grubenv}" pond_boot_state
